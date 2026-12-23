@@ -83,9 +83,13 @@ const reasoningRejected = new Set<string>()
 const rejectionKey = (connection: Pick<ResolvedByokConnection, 'id' | 'revision'>) =>
   `${connection.id}:${connection.revision}`
 
+/** Parameters a provider refused by name, per connection revision. */
+const unsupportedParametersRejected = new Map<string, Set<string>>()
+
 export function clearByokReasoningRejections(): void {
   reasoningRejected.clear()
   replayRejected.clear()
+  unsupportedParametersRejected.clear()
 }
 
 /** Error text that names the field we added, not merely any 400. */
@@ -230,6 +234,255 @@ function stripReasoningEffort(
   if (body.reasoning_effort !== effort) return undefined
   const { reasoning_effort: _effort, ...rest } = body
   return rest
+}
+
+/**
+ * Optional request fields a strict OpenAI-compatible provider may refuse by
+ * name. Dropping one still leaves a usable request; fields that change the
+ * request's contract (`model`, `messages`, `stream`, `tools`, `tool_choice`,
+ * `response_format`) are never dropped.
+ */
+const DROPPABLE_PARAMETERS = new Set([
+  'stream_options',
+  'reasoning_effort',
+  'reasoning',
+  'thinking',
+  'verbosity',
+  'frequency_penalty',
+  'presence_penalty',
+  'seed',
+  'stop',
+  'user',
+  'safety_identifier',
+  'max_tokens',
+  'max_completion_tokens',
+  'parallel_tool_calls',
+])
+
+export function isByokDroppableParameter(name: string): boolean {
+  return DROPPABLE_PARAMETERS.has(name)
+}
+
+const DROPPABLE_PARAMETER_PATTERN = new RegExp(
+  `\\b(?:${[...DROPPABLE_PARAMETERS]
+    .sort((a, b) => b.length - a.length)
+    .join('|')})\\b`,
+)
+
+function topLevelParameter(path: string): string | undefined {
+  const cleaned = path.trim().replace(/^['"`]+|['"`]+$/g, '')
+  const withoutBody = cleaned.startsWith('body.') ? cleaned.slice(5) : cleaned
+  return withoutBody.split(/[.[\]]/)[0] || undefined
+}
+
+const UNSUPPORTED_PARAMETER_MESSAGE =
+  /\b(?:unsupported parameter|unrecognized request argument supplied|unknown parameter|unknown name|unknown field|extra inputs are not permitted)\b/i
+
+function rejectedParameterFromJson(text: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    return undefined
+  const root = parsed as Record<string, unknown>
+  const error =
+    root.error && typeof root.error === 'object' && !Array.isArray(root.error)
+      ? (root.error as Record<string, unknown>)
+      : root
+  const message =
+    root.message &&
+    typeof root.message === 'object' &&
+    !Array.isArray(root.message)
+      ? (root.message as Record<string, unknown>)
+      : undefined
+  const errorMessage =
+    error.message &&
+    typeof error.message === 'object' &&
+    !Array.isArray(error.message)
+      ? (error.message as Record<string, unknown>)
+      : undefined
+  const containers = [root, error, message, errorMessage].filter(
+    (value): value is Record<string, unknown> => value !== undefined,
+  )
+  const entries: Record<string, unknown>[] = [...containers]
+  for (const container of containers) {
+    if (Array.isArray(container.detail)) {
+      for (const item of container.detail) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          entries.push(item as Record<string, unknown>)
+        }
+      }
+    }
+  }
+  const codes = [error.code, error.type, root.code, root.error].filter(
+    (value): value is string => typeof value === 'string',
+  )
+  const unsupportedCode = codes.some(
+    (code) => code.toLowerCase() === 'unsupported_parameter',
+  )
+  const param =
+    typeof error.param === 'string'
+      ? error.param
+      : typeof root.param === 'string'
+        ? root.param
+        : undefined
+  if (param && unsupportedCode) return topLevelParameter(param)
+  for (const entry of entries) {
+    const text =
+      typeof entry.msg === 'string'
+        ? entry.msg
+        : typeof entry.message === 'string'
+          ? entry.message
+          : undefined
+    if (
+      text &&
+      /extra inputs are not permitted/i.test(text) &&
+      Array.isArray(entry.loc)
+    ) {
+      const loc = entry.loc.filter(
+        (part): part is string => typeof part === 'string',
+      )
+      const name = loc[0] === 'body' ? loc[1] : loc[0]
+      if (name) return topLevelParameter(name)
+    }
+  }
+  const messages = [root.message, error.message, root.error, error.error].filter(
+    (value): value is string => typeof value === 'string',
+  )
+  if (
+    param &&
+    messages.some((text) => UNSUPPORTED_PARAMETER_MESSAGE.test(text))
+  ) {
+    return topLevelParameter(param)
+  }
+  if (unsupportedCode) {
+    for (const text of messages) {
+      const fromText = rejectedParameterFromText(text)
+      if (fromText) return fromText
+    }
+    for (const text of messages) {
+      const name = DROPPABLE_PARAMETER_PATTERN.exec(text)?.[0]
+      if (name) return name
+    }
+  }
+  return undefined
+}
+
+const UNKNOWN_NAME =
+  /\bunknown name\s+\\?['"`]([^'"`\\\n]{1,120})\\?['"`](?:\s+at\s+\\?['"`]([^'"`\\\n]{1,120})\\?['"`])?/i
+
+function unknownNameParameter(text: string): string | undefined {
+  const match = UNKNOWN_NAME.exec(text)
+  if (!match) return undefined
+  const parent = match[2] ? topLevelParameter(match[2]) : undefined
+  if (parent && DROPPABLE_PARAMETERS.has(parent)) return parent
+  const name = match[1] ? topLevelParameter(match[1]) : undefined
+  return name && DROPPABLE_PARAMETERS.has(name) ? name : undefined
+}
+
+const REJECTED_PARAMETER_PATTERNS: readonly RegExp[] = [
+  /\bunsupported parameter[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bunrecognized request argument supplied[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bunknown parameter[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bunsupported_parameter\b[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bunknown field[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bnot supported by this model[\s:=]*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /\bextra inputs are not permitted\b[^A-Za-z0-9_]*\bfield\s*[:=]?\s*\\?['"`]?((?:body\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)/i,
+  /(?:^|[\s"'`{,\[:])(?:body\.)?([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_-]+)*\\?['"`]?\s*:\s*\\?['"`]?extra inputs are not permitted/i,
+]
+
+function rejectedParameterFromText(text: string): string | undefined {
+  const unknownName = unknownNameParameter(text)
+  if (unknownName) return unknownName
+  for (const pattern of REJECTED_PARAMETER_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match?.[1]) return topLevelParameter(match[1])
+  }
+  return undefined
+}
+
+/**
+ * The top-level request parameter a provider's 400/422 body names as
+ * unsupported, when it is one this module can safely drop — else undefined.
+ * Only the classified name leaves this function; the provider's text never
+ * reaches a user-facing message.
+ */
+export function byokRejectedParameter(errorText: string): string | undefined {
+  const text = errorText.slice(0, 16_384)
+  if (!text) return undefined
+  const name =
+    rejectedParameterFromJson(text) ?? rejectedParameterFromText(text)
+  return name && DROPPABLE_PARAMETERS.has(name) ? name : undefined
+}
+
+/**
+ * When a 400/422 says a request parameter is unsupported and names one this
+ * module can safely drop, the same request body without it — else undefined.
+ * The rejection is remembered for the connection revision, so later requests
+ * skip the field too.
+ */
+export function byokUnsupportedParameterRetryBody(
+  connection: ResolvedByokConnection,
+  requestBody: unknown,
+  status: number,
+  errorText: string,
+): string | undefined {
+  if (status !== 400 && status !== 422) return undefined
+  if (typeof requestBody !== 'string') return undefined
+  const parameter = byokRejectedParameter(errorText)
+  if (!parameter) return undefined
+  let body: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(requestBody)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return undefined
+    body = parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  if (!(parameter in body)) return undefined
+  const rest = { ...body }
+  delete rest[parameter]
+  const key = rejectionKey(connection)
+  const rejected = unsupportedParametersRejected.get(key) ?? new Set<string>()
+  rejected.add(parameter)
+  unsupportedParametersRejected.set(key, rejected)
+  return JSON.stringify(rest)
+}
+
+/**
+ * The serialized request body without parameters this connection's provider
+ * rejected earlier, or undefined when there is nothing to drop. The AI SDK
+ * adds `stream_options` after `byokRequestTransform`, so the fetch wrapper
+ * applies remembered rejections to the final body.
+ */
+export function byokStripRejectedParameters(
+  connection: Pick<ResolvedByokConnection, 'id' | 'revision'>,
+  requestBody: unknown,
+): string | undefined {
+  if (typeof requestBody !== 'string') return undefined
+  const rejected = unsupportedParametersRejected.get(rejectionKey(connection))
+  if (!rejected || rejected.size === 0) return undefined
+  let body: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(requestBody)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return undefined
+    body = parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  let changed = false
+  for (const parameter of rejected) {
+    if (parameter in body) {
+      delete body[parameter]
+      changed = true
+    }
+  }
+  return changed ? JSON.stringify(body) : undefined
 }
 
 /**

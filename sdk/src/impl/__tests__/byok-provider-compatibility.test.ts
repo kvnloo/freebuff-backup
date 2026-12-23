@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
-import { clearByokReasoningRejections } from '../byok-request'
+import {
+  byokRejectedParameter,
+  clearByokReasoningRejections,
+} from '../byok-request'
 import { getModelForRequest } from '../model-provider'
 
 import type {
@@ -678,4 +681,246 @@ describe('BYOK tool schemas', () => {
       expect(JSON.stringify(body)).not.toContain('\\\\p{')
     })
   }
+})
+
+describe('BYOK unsupported parameter retry', () => {
+  // Report (2026-12-17, Desktop + Pollinations): GLM-5.3 failed every
+  // streaming request with HTTP 400 while Kimi accepted it; the issue guessed
+  // reasoning/structured-output and asked for a body dump. The BYOK streaming
+  // body sends stream_options, which strict providers reject with
+  // unsupported_parameter; the retry loop only handled reasoning fields.
+  const unsupported = (parameter: string, canary = '') =>
+    Response.json(
+      {
+        status: 400,
+        success: false,
+        error: {
+          code: 'unsupported_parameter',
+          message: `Unsupported parameter: '${parameter}' is not supported with this model.${canary ? ` ${canary}` : ''}`,
+        },
+      },
+      { status: 400 },
+    )
+
+  const okStream = () =>
+    new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } },
+    )
+
+  function model(
+    overrides: Partial<ResolvedByokConnection>,
+    answer: (body: Record<string, unknown>) => Response,
+  ) {
+    const bodies: Array<Record<string, unknown>> = []
+    globalThis.fetch = (async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      bodies.push(body)
+      return answer(body)
+    }) as typeof fetch
+    const languageModel = getModelForRequest({
+      apiKey: 'hosted-key-must-not-be-sent',
+      model: 'ignored',
+      byok: { ...connection, ...overrides },
+    }) as LanguageModelV2
+    return { languageModel, bodies }
+  }
+
+  async function stream(languageModel: LanguageModelV2) {
+    const result = await languageModel.doStream(options)
+    const reader = result.stream.getReader()
+    let text = ''
+    while (true) {
+      const next = await reader.read()
+      if (next.done) break
+      if (next.value.type === 'error') throw next.value.error
+      if (next.value.type === 'text-delta') text += next.value.delta
+    }
+    return text
+  }
+
+  const pollinations = {
+    baseUrl: 'https://gen.pollinations.ai/v1',
+    model: 'z-ai/glm-5.3',
+  }
+
+  test('a 400 naming stream_options is retried once without it, and remembered', async () => {
+    const { languageModel, bodies } = model(pollinations, (body) =>
+      'stream_options' in body ? unsupported('stream_options') : okStream(),
+    )
+    expect(await stream(languageModel)).toBe('OK')
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0]!.stream_options).toEqual({ include_usage: true })
+    expect(bodies[1]).not.toHaveProperty('stream_options')
+    const { stream_options: _dropped, ...rest } = bodies[0]!
+    expect(bodies[1]).toEqual(rest)
+
+    expect(await stream(languageModel)).toBe('OK')
+    expect(bodies).toHaveLength(3)
+    expect(bodies[2]).not.toHaveProperty('stream_options')
+
+    // A new revision (an edited connection) asks afresh.
+    const edited = model({ ...pollinations, revision: 2 }, (body) =>
+      'stream_options' in body ? unsupported('stream_options') : okStream(),
+    )
+    expect(await stream(edited.languageModel)).toBe('OK')
+    expect(edited.bodies[0]!.stream_options).toEqual({ include_usage: true })
+    expect(edited.bodies[1]).not.toHaveProperty('stream_options')
+  })
+
+  test('a 400 naming a required field is not retried and keeps the sanitized message', async () => {
+    for (const field of ['tools', 'messages']) {
+      const canary = 'provider-body-secret-canary'
+      const { languageModel, bodies } = model(pollinations, () =>
+        unsupported(field, canary),
+      )
+      const error = await stream(languageModel).catch((caught) => caught)
+      expect(bodies).toHaveLength(1)
+      expect(bodies[0]).toHaveProperty(field)
+      expect(String((error as Error).message)).toBe(
+        'BYOK provider request failed (HTTP 400). Check the provider settings and retry.',
+      )
+      expect(String((error as Error).message)).not.toContain(canary)
+    }
+  })
+
+  test('a 400 naming an unknown field is not retried', async () => {
+    const canary = 'provider-body-secret-canary'
+    const { languageModel, bodies } = model(pollinations, () =>
+      Response.json(
+        { error: { message: `Unknown parameter: 'mystery_field'. ${canary}` } },
+        { status: 400 },
+      ),
+    )
+    const error = await stream(languageModel).catch((caught) => caught)
+    expect(bodies).toHaveLength(1)
+    expect(String((error as Error).message)).toBe(
+      'BYOK provider request failed (HTTP 400). Check the provider settings and retry.',
+    )
+    expect(String((error as Error).message)).not.toContain(canary)
+    expect(String((error as Error).message)).not.toContain('mystery_field')
+  })
+
+  test('a retry that still fails names the rejected parameter, never the provider body', async () => {
+    const canary = 'provider-body-secret-canary'
+    const { languageModel, bodies } = model(pollinations, () =>
+      unsupported('stream_options', canary),
+    )
+    const error = await stream(languageModel).catch((caught) => caught)
+    expect(bodies).toHaveLength(2)
+    expect(String((error as Error).message)).toBe(
+      'BYOK provider rejected the request parameter "stream_options" (HTTP 400).',
+    )
+    expect(String((error as Error).message)).not.toContain(canary)
+  })
+
+  test('real provider bodies naming stream_options are retried', async () => {
+    const formats: Array<[string, number]> = [
+      // Mistral 422: Pydantic detail nested under message.
+      [
+        '{"object":"error","message":{"detail":[{"type":"extra_forbidden","loc":["body","stream_options","include_usage"],"msg":"Extra inputs are not permitted","input":true,"url":"https://errors.pydantic.dev/2.10/v/extra_forbidden"}]},"type":"invalid_request_error","param":null,"code":null}',
+        422,
+      ],
+      // Fireworks 400: the field follows the message.
+      [
+        '{"error":{"object":"error","type":"invalid_request_error","message":"Extra inputs are not permitted, field: \'stream_options\'"}}',
+        400,
+      ],
+      // Google 400: "Unknown name".
+      [
+        '{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \\"stream_options\\": Cannot find field.","status":"INVALID_ARGUMENT"}}',
+        400,
+      ],
+      // Databricks 400: Go's unknown-field error.
+      ['Bad Request: Bad request: json: unknown field "stream_options"', 400],
+    ]
+    for (const [index, [errorBody, status]] of formats.entries()) {
+      const { languageModel, bodies } = model(
+        { ...pollinations, id: `format-${index}` },
+        (body) =>
+          'stream_options' in body
+            ? new Response(errorBody, {
+                status,
+                headers: { 'content-type': 'application/json' },
+              })
+            : okStream(),
+      )
+      expect(await stream(languageModel)).toBe('OK')
+      expect(bodies).toHaveLength(2)
+      expect(bodies[0]!.stream_options).toEqual({ include_usage: true })
+      expect(bodies[1]).not.toHaveProperty('stream_options')
+    }
+  })
+
+  test('a later retry restarts the list so an earlier handler can run', async () => {
+    const { languageModel, bodies } = model(
+      {
+        baseUrl: 'https://api.anthropic.com/v1',
+        model: 'claude-sonnet-4-5',
+        reasoningEffort: 'high',
+      },
+      (body) => {
+        if ('stream_options' in body) return unsupported('stream_options')
+        if ('thinking' in body) return unsupported('thinking')
+        return okStream()
+      },
+    )
+    expect(await stream(languageModel)).toBe('OK')
+    expect(bodies).toHaveLength(3)
+    expect(bodies[0]!.stream_options).toEqual({ include_usage: true })
+    expect(bodies[0]!.thinking).toEqual({
+      type: 'enabled',
+      budget_tokens: 16_384,
+    })
+    expect(bodies[1]).not.toHaveProperty('stream_options')
+    expect(bodies[1]!.thinking).toEqual({
+      type: 'enabled',
+      budget_tokens: 16_384,
+    })
+    expect(bodies[2]).not.toHaveProperty('stream_options')
+    expect(bodies[2]).not.toHaveProperty('thinking')
+    expect(bodies[2]!.max_tokens).toBe(4096)
+  })
+
+  test('classifies the remaining unsupported-parameter formats', () => {
+    const cases: Array<[string, string | undefined]> = [
+      ["Unknown parameter: 'body.stream_options'", 'stream_options'],
+      ["Unsupported parameter: 'body.stream_options'", 'stream_options'],
+      [
+        'Unrecognized request argument supplied: body.stream_options',
+        'stream_options',
+      ],
+      [
+        '{"error":{"message":"Extra inputs are not permitted","param":"stream_options","type":"invalid_request_error"}}',
+        'stream_options',
+      ],
+      ['{"stream_options":"Extra inputs are not permitted"}', 'stream_options'],
+      [
+        '{"error":{"code":"unsupported_parameter","message":"A parameter in the request is not supported by this model: stream_options."}}',
+        'stream_options',
+      ],
+      [
+        '{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \\"include_obfuscation\\" at \'stream_options\': Cannot find field.","status":"INVALID_ARGUMENT"}}',
+        'stream_options',
+      ],
+      [
+        '{"error":{"object":"error","type":"invalid_request_error","code":"invalid_request_error","message":"Extra inputs are not permitted, field: \'stream_options.include_obfuscation\', value: True"}}',
+        'stream_options',
+      ],
+      // Fields that change the request's contract, and unrelated errors, stay
+      // unclassified.
+      [
+        '{"error":{"message":"Unsupported parameter: \'response_format\' is not supported with this model."}}',
+        undefined,
+      ],
+      [
+        '{"error":{"message":"Unsupported parameter: \'tool_choice\' is not supported with this model."}}',
+        undefined,
+      ],
+      ['{"error":{"message":"messages: too long"}}', undefined],
+    ]
+    for (const [body, expected] of cases) {
+      expect(byokRejectedParameter(body)).toBe(expected)
+    }
+  })
 })
